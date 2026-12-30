@@ -2,7 +2,6 @@ use super::*;
 use crate::flow::Graph;
 impl App {
     pub(crate) fn open_flow(&mut self, id: Option<String>, ctx: &Context) {
-        self.follow = false;
         if id.is_none() && self.flow.graph.is_some() {
             self.flow.open = true;
             return;
@@ -23,11 +22,7 @@ impl App {
             .default_width(350.)
             .frame(
                 Frame::window(&ctx.style())
-                    .fill(if self.prefs.light {
-                        C::WHITE
-                    } else {
-                        c(0x191e29)
-                    })
+                    .fill(t.raised)
                     .inner_margin(20)
                     .corner_radius(14),
             )
@@ -159,12 +154,23 @@ impl App {
         });
         ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {
-            let res = ui.add(
-                TextEdit::singleline(&mut self.flow.query)
-                    .hint_text("Find or enter a trace ID")
-                    .desired_width(205.)
-                    .margin(vec2(10., 7.)),
-            );
+            let id = eframe::egui::Id::new("trace_id_input");
+            let active = ui.memory(|m| m.has_focus(id));
+            let res = Frame::NONE
+                .fill(t.panel)
+                .stroke(Stroke::new(1_f32, if active { t.accent } else { t.line }))
+                .corner_radius(9)
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.flow.query)
+                            .id(id)
+                            .frame(false)
+                            .hint_text("Find or enter a trace ID")
+                            .desired_width(205.),
+                    )
+                })
+                .inner;
             if (button(ui, "Draw", t, true).clicked()
                 || res.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                 && !self.flow.query.trim().is_empty()
@@ -233,7 +239,11 @@ impl App {
         }
         let Some(g) = &self.flow.graph else {
             ui.add_space(38.);
-            ui.heading("No matching trace found");
+            ui.heading(if self.flow.catalog.is_empty() {
+                "No trace IDs found"
+            } else {
+                "No matching trace found"
+            });
             ui.label(txt("Look for trace_id, request_id or correlation_id in the logs. Open an event to inspect its fields.",t.muted));
             return;
         };
@@ -390,6 +400,19 @@ impl App {
                         true,
                         r.width() - 184.,
                     );
+                    accessible(
+                        ui,
+                        &res,
+                        || {
+                            format!(
+                                "{}, {}, {}",
+                                f.event.time(),
+                                LEVELS[f.event.level as usize],
+                                f.message
+                            )
+                        },
+                        t,
+                    );
                     if res
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(&f.message)
@@ -445,8 +468,10 @@ fn canvas(ui: &mut Ui, g: &Graph, selected: &mut usize, h: f32, t: Theme, motion
     let grid = layout(g);
     let cols = 1 + grid.iter().map(|v| v.0).max().unwrap_or(0);
     let rows = 1 + grid.iter().map(|v| v.1).max().unwrap_or(0);
-    let width = ui.available_width().max(cols as f32 * 246.);
-    let height = h.max(rows as f32 * 114.);
+    let width = ui.available_width().max(cols as f32 * 202.);
+    let height = h.max(rows as f32 * 78.);
+    let compact = height / (rows as f32) < 99.;
+    let node_width = (width / cols as f32 - 42.).clamp(152., 184.);
     let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let p = ui.painter_at(r);
     let clip = p.clip_rect();
@@ -468,7 +493,7 @@ fn canvas(ui: &mut Ui, g: &Graph, selected: &mut usize, h: f32, t: Theme, motion
                     width * (d as f32 + 0.5) / cols as f32,
                     height * (row as f32 + 0.5) / count as f32,
                 );
-            Rect::from_center_size(center, vec2(184., 85.))
+            Rect::from_center_size(center, vec2(node_width, if compact { 66. } else { 85. }))
         })
         .collect();
     let time = ui.input(|i| i.time) as f32;
@@ -550,20 +575,29 @@ fn canvas(ui: &mut Ui, g: &Graph, selected: &mut usize, h: f32, t: Theme, motion
             StrokeKind::Inside,
         );
         let origin = rect.min;
-        p.circle_filled(origin + vec2(18., 19.), 4., col);
+        let label_y = if compact { 14. } else { 19. };
+        p.circle_filled(origin + vec2(18., label_y), 4., col);
         paint(
             ui,
-            origin + vec2(30., 19.),
+            origin + vec2(30., label_y),
             ["ERROR", "WARNING", "NO ERRORS"][k],
             col,
             11.5,
             false,
             140.,
         );
-        paint(ui, origin + vec2(14., 42.), &n.name, t.fg, 16., false, 157.);
         paint(
             ui,
-            origin + vec2(14., 65.),
+            origin + vec2(14., if compact { 32. } else { 42. }),
+            &n.name,
+            t.fg,
+            16.,
+            false,
+            node_width - 24.,
+        );
+        paint(
+            ui,
+            origin + vec2(14., if compact { 52. } else { 65. }),
             format!(
                 "{}   /   {}",
                 count(n.counts.iter().sum::<usize>(), "event"),
@@ -573,6 +607,20 @@ fn canvas(ui: &mut Ui, g: &Graph, selected: &mut usize, h: f32, t: Theme, motion
             12.,
             false,
             155.,
+        );
+        accessible(
+            ui,
+            &res,
+            || {
+                format!(
+                    "{}, {} events, {} errors, {} warnings",
+                    n.name,
+                    n.counts.iter().sum::<usize>(),
+                    n.counts[0],
+                    n.counts[1]
+                )
+            },
+            t,
         );
         res.on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(&n.name);
@@ -594,7 +642,7 @@ fn timeline(
         Some((a, b)) => (g.events[i].event.sort - a) as f32 / (b - a) as f32,
         None => i as f32 / (g.events.len() - 1).max(1) as f32,
     };
-    let lane = ((height - 38.) / g.nodes.len() as f32).clamp(44., 62.);
+    let lane = ((height - 38.) / g.nodes.len() as f32).clamp(28., 62.);
     ScrollArea::vertical()
         .id_salt(("lanes", &g.id))
         .max_height(height)
@@ -655,22 +703,24 @@ fn timeline(
                 }
                 paint(
                     ui,
-                    rect.left_center() + vec2(12., -8.),
+                    rect.left_center() + vec2(12., if lane < 44. { 0. } else { -8. }),
                     &node.name,
                     t.fg,
                     14.,
                     false,
                     142.,
                 );
-                paint(
-                    ui,
-                    rect.left_center() + vec2(12., 10.),
-                    count(node.counts.iter().sum(), "event"),
-                    t.muted,
-                    12.,
-                    false,
-                    142.,
-                );
+                if lane >= 44. {
+                    paint(
+                        ui,
+                        rect.left_center() + vec2(12., 10.),
+                        count(node.counts.iter().sum(), "event"),
+                        t.muted,
+                        12.,
+                        false,
+                        142.,
+                    );
+                }
                 let points: Vec<_> = g
                     .events
                     .iter()
@@ -709,6 +759,7 @@ fn timeline(
                         *reveal = Some(f.event.id())
                     }
                 }
+                accessible(ui, &res, || format!("{} timeline", node.name), t);
                 let res = res.on_hover_cursor(CursorIcon::PointingHand);
                 if let Some((at, f)) = hit {
                     p.circle_stroke(at, 10., Stroke::new(1.5_f32, t.fg));

@@ -57,6 +57,41 @@ impl Theme {
         }
     }
 }
+
+fn luminance(c: C) -> f32 {
+    let v = Rgba::from(c);
+    0.2126 * v.r() + 0.7152 * v.g() + 0.0722 * v.b()
+}
+fn contrast(a: C, b: C) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+fn readable(fg: C, bg: C) -> C {
+    let l = luminance(bg);
+    let meets = |c| contrast(c, bg) >= 4.5;
+    if meets(fg) {
+        return fg;
+    }
+    let target = if l > 0.1791288 { C::BLACK } else { C::WHITE };
+    (1..=100)
+        .map(|i| fg.lerp_to_gamma(target, i as f32 / 100.))
+        .find(|c| meets(*c))
+        .unwrap_or(target)
+}
+fn accessible(ui: &Ui, r: &Response, label: impl Fn() -> String, t: Theme) {
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), label()));
+    if r.has_focus() {
+        ui.painter().rect_stroke(
+            r.rect.shrink(1.),
+            5,
+            Stroke::new(2_f32, readable(t.accent, t.raised)),
+            StrokeKind::Inside,
+        );
+        if r.gained_focus() {
+            r.scroll_to_me(None);
+        }
+    }
+}
 fn frame(color: C, pad: i8) -> Frame {
     Frame::NONE.fill(color).inner_margin(pad)
 }
@@ -91,7 +126,17 @@ fn paint(ui: &Ui, p: Pos2, s: impl ToString, col: C, size: f32, mono: bool, w: f
         );
 }
 fn nav(ui: &mut Ui, name: &str, count: usize, color: C, on: bool, t: Theme) -> Response {
-    let (r, res) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::click());
+    let (r, res) = ui.allocate_exact_size(
+        vec2(
+            ui.available_width(),
+            if ui.ctx().screen_rect().height() < 700. {
+                27.
+            } else {
+                34.
+            },
+        ),
+        Sense::click(),
+    );
     let hover = ui
         .ctx()
         .animate_bool(res.id.with("hover"), res.hovered() || on);
@@ -131,15 +176,17 @@ fn nav(ui: &mut Ui, name: &str, count: usize, color: C, on: bool, t: Theme) -> R
         FontId::monospace(12.),
         if on { t.accent } else { t.muted },
     );
+    accessible(ui, &res, || format!("{name}, {count} events"), t);
     res.on_hover_cursor(CursorIcon::PointingHand)
 }
 fn section(ui: &mut Ui, s: &str, t: Theme) {
-    ui.add_space(17.);
+    let compact = ui.ctx().screen_rect().height() < 700.;
+    ui.add_space(if compact { 4. } else { 17. });
     ui.horizontal(|ui| {
         ui.add_space(8.);
         ui.label(small(s, t.muted));
     });
-    ui.add_space(5.);
+    ui.add_space(if compact { 1. } else { 5. });
 }
 impl App {
     pub fn draw(&mut self, ctx: &Context) {
@@ -163,14 +210,54 @@ impl App {
         t.accent = palette[0];
         t.levels[..4].copy_from_slice(&palette[1..5]);
         t.bg = palette[5];
+        let custom = self.prefs.colors[self.prefs.light as usize][5].is_some();
+        let bright = if custom {
+            luminance(t.bg) > 0.1791288
+        } else {
+            self.prefs.light
+        };
+        if custom {
+            let base = Theme::new(bright);
+            t.fg = readable(base.fg, t.bg);
+            t.muted = readable(base.muted, t.bg);
+            t.line = t.bg.lerp_to_gamma(t.fg, 0.2);
+            t.accent = readable(t.accent, t.bg);
+            for col in &mut t.levels {
+                *col = readable(*col, t.bg);
+            }
+        }
         t.sel = t.bg.lerp_to_gamma(t.accent, 0.17);
         t.panel = t.bg.lerp_to_gamma(t.fg, 0.045);
         t.raised = t.bg.lerp_to_gamma(t.fg, 0.095);
-        let alpha = self.prefs.opacity as f32 / 100.;
+        if custom {
+            // Move supporting surfaces away from the text luminance when an
+            // arbitrary background leaves little contrast headroom.
+            let surface = if bright { C::WHITE } else { C::BLACK };
+            t.panel = t.bg.lerp_to_gamma(surface, 0.08);
+            t.raised = t.bg.lerp_to_gamma(surface, 0.18);
+            t.sel = t.raised.lerp_to_gamma(t.accent, 0.12);
+            if readable(t.fg, t.sel) != t.fg {
+                t.sel = t.raised;
+            }
+        }
+        // A translucent custom surface can expose either a white or black desktop.
+        // Increase its opacity only as much as primary text contrast requires.
+        let alpha = (self.prefs.opacity..=100)
+            .map(|n| n as f32 / 100.)
+            .find(|&a| {
+                if !custom {
+                    return true;
+                }
+                let bg = t.bg.gamma_multiply(a);
+                let extra = if bright { 0 } else { 255 - bg.a() };
+                let channel = |x: u8| x.saturating_add(extra);
+                let worst = C::from_rgb(channel(bg.r()), channel(bg.g()), channel(bg.b()));
+                contrast(t.fg, worst) >= 4.5
+            })
+            .unwrap_or(1.);
         t.bg = t.bg.gamma_multiply(alpha);
         t.panel = t.panel.gamma_multiply(alpha);
-
-        let mut v = if self.prefs.light {
+        let mut v = if bright {
             Visuals::light()
         } else {
             Visuals::dark()
@@ -252,8 +339,7 @@ impl App {
                             self.focus = true
                         }
                         if !self.sources.is_empty() && button(ui, "Close all", t, false).clicked() {
-                            self.sources.clear();
-                            self.reset()
+                            self.confirm_close = true;
                         }
                     });
                 });
@@ -300,10 +386,13 @@ impl App {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(6.);
-                        ui.label(small(
-                            "UTF-8     •     UTC       |       F1   Shortcuts",
-                            t.muted,
-                        ));
+                        if ui
+                            .add(Button::new(small("F1   Shortcuts", t.muted)).frame(false))
+                            .clicked()
+                        {
+                            self.help = true
+                        }
+                        ui.label(small("UTF-8     •     UTC       |", t.muted));
                     });
                 });
             });
@@ -441,10 +530,15 @@ impl App {
                 frame(t.bg, 16).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Event stream").size(21.).strong());
-                        ui.label(txt(
-                            format!("  {} results", self.index.events.len()),
-                            t.muted,
-                        ));
+                        if !self.index.errors.is_empty() && !self.index.events.is_empty() {
+                            ui.label(txt("Partial results", t.levels[1]))
+                                .on_hover_text(self.index.errors.join("\n"));
+                        } else {
+                            ui.label(txt(
+                                format!("  {} results", self.index.events.len()),
+                                t.muted,
+                            ));
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !self.sample()
                                 && button(
@@ -502,12 +596,17 @@ impl App {
                                     [p + vec2(4., 4.), p + vec2(9., 9.)],
                                     Stroke::new(1.6f32, t.muted),
                                 );
+                                let search_controls = if self.filter.text.is_empty() {
+                                    91.
+                                } else {
+                                    129.
+                                };
                                 let res = ui.add(
                                     TextEdit::singleline(&mut self.filter.text)
                                         .id(sid)
                                         .frame(false)
                                         .font(FontId::monospace(14.))
-                                        .desired_width(ui.available_width() - 140.)
+                                        .desired_width(ui.available_width() - search_controls)
                                         .hint_text("Search messages, fields, trace IDs…    Ctrl+K"),
                                 );
                                 if self.focus {
@@ -541,9 +640,10 @@ impl App {
                                     self.filter.regex = !self.filter.regex;
                                     self.change()
                                 }
-                                if button(ui, "×", t, false)
-                                    .on_hover_text("Clear search")
-                                    .clicked()
+                                if !self.filter.text.is_empty()
+                                    && button(ui, "×", t, false)
+                                        .on_hover_text("Clear search")
+                                        .clicked()
                                 {
                                     self.filter.text.clear();
                                     self.change()
@@ -556,6 +656,30 @@ impl App {
                 });
                 self.rows(ui, t);
             });
+        if self.confirm_close {
+            let modal = Modal::new(eframe::egui::Id::new("close_session")).show(ctx, |ui| {
+                ui.heading("Close all files?");
+                ui.label(format!(
+                    "This clears {} files and {} session bookmarks.",
+                    self.sources.len(),
+                    self.marks.len()
+                ));
+                ui.add_space(8.);
+                ui.horizontal(|ui| {
+                    if button(ui, "Cancel", t, false).clicked() {
+                        self.confirm_close = false;
+                    }
+                    if button(ui, "Close files", t, true).clicked() {
+                        self.confirm_close = false;
+                        self.sources.clear();
+                        self.reset();
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.confirm_close = false;
+            }
+        }
         self.appearance(ctx, t, palette);
         if self.help {
             Window::new("Keyboard shortcuts")
@@ -667,15 +791,15 @@ impl App {
 
     fn rows(&mut self, ui: &mut Ui, t: Theme) {
         let width = ui.available_width();
-        let x = if width < 850. { 325. } else { 367. };
+        ui.spacing_mut().item_spacing.y = 0.;
         let (r, _) = ui.allocate_exact_size(vec2(width, 31.), Sense::hover());
         ui.painter().rect_filled(r, 0, t.panel);
-        for (offset, label) in [
-            (32., "TIME"),
-            (151., "LEVEL"),
-            (230., "SOURCE"),
-            (x, "MESSAGE"),
-        ] {
+        let minimum = [108., 67., 80.];
+        let defaults = [119., 79., if width < 850. { 95. } else { 137. }];
+        let mut offset = 32.;
+        let mut starts = [0.; 4];
+        for (i, label) in ["TIME", "LEVEL", "SOURCE", "MESSAGE"].iter().enumerate() {
+            starts[i] = offset;
             paint(
                 ui,
                 r.left_center() + vec2(offset, 0.),
@@ -683,9 +807,44 @@ impl App {
                 t.muted,
                 12.5,
                 false,
-                100.,
-            )
+                75.,
+            );
+            if i == 3 {
+                break;
+            }
+            let max =
+                (width - offset - 140. - minimum[i + 1..].iter().sum::<f32>()).max(minimum[i]);
+            let size = (defaults[i] + self.columns[i]).clamp(minimum[i], max);
+            offset += size;
+            let x = r.left() + offset - 7.;
+            let grip = ui
+                .interact(
+                    Rect::from_center_size(pos2(x, r.center().y), vec2(12., r.height())),
+                    ui.id().with(("width", i)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::ResizeHorizontal);
+            if grip.dragged() {
+                self.columns[i] = (size + grip.drag_delta().x).clamp(minimum[i], max) - defaults[i]
+            }
+            if grip.double_clicked() {
+                self.columns[i] = 0.;
+            }
+            ui.painter().vline(
+                x,
+                r.top() + 7. ..=r.bottom() - 7.,
+                Stroke::new(
+                    1_f32,
+                    if grip.hovered() || grip.dragged() {
+                        t.accent
+                    } else {
+                        t.line
+                    },
+                ),
+            );
+            grip.on_hover_text("Drag to resize. Double-click to reset.");
         }
+        let [_, level_x, source_x, x] = starts;
         let idx = self.index.clone();
         if idx.events.is_empty() {
             ui.vertical_centered(|ui| {
@@ -693,6 +852,8 @@ impl App {
                 ui.label(txt(
                     if self.busy {
                         "Reading logs…"
+                    } else if !self.index.errors.is_empty() {
+                        "Unable to load results. Check the input or press F5 to retry."
                     } else if self.filter.marks.is_some() && self.marks.is_empty() {
                         "No bookmarks yet. Select a row and press Ctrl+B."
                     } else if self.index.counts.iter().sum::<usize>() == 0 {
@@ -715,8 +876,9 @@ impl App {
             .id_salt("stream")
             .auto_shrink([false, false]);
         if let Some(i) = self.jump.take() {
-            scroll = scroll
-                .vertical_scroll_offset((i as f32 * 31. - ui.available_height() * 0.4).max(0.))
+            scroll = scroll.vertical_scroll_offset(
+                (i as f32 * 31. - (ui.available_height() * 0.4 / 31.).round() * 31.).max(0.),
+            )
         }
         let mut missing = vec![];
         ui.spacing_mut().item_spacing.y = 0.;
@@ -762,8 +924,17 @@ impl App {
                         if chosen { t.accent } else { col },
                     );
                 }
-                if self.marks.contains(&e.id()) || res.hovered() {
-                    paint(ui, p + vec2(9., 0.), "★", t.levels[1], 14., false, 21.)
+                let saved = self.marks.contains(&e.id());
+                if saved || res.hovered() {
+                    paint(
+                        ui,
+                        p + vec2(9., 0.),
+                        if saved { "★" } else { "☆" },
+                        t.levels[1],
+                        14.,
+                        false,
+                        21.,
+                    )
                 }
                 paint(
                     ui,
@@ -772,15 +943,15 @@ impl App {
                     if chosen { t.fg } else { t.muted },
                     13.,
                     true,
-                    114.,
+                    level_x - 39.,
                 );
                 painter.rect_filled(
-                    Rect::from_center_size(p + vec2(177., 0.), vec2(58., 20.)),
+                    Rect::from_center_size(p + vec2(level_x + 26., 0.), vec2(58., 20.)),
                     4,
                     bg.lerp_to_gamma(col, 0.13),
                 );
                 painter.text(
-                    p + vec2(177., 0.),
+                    p + vec2(level_x + 26., 0.),
                     Align2::CENTER_CENTER,
                     LEVELS[lv].to_uppercase(),
                     FontId::monospace(12.),
@@ -788,8 +959,16 @@ impl App {
                 );
                 let name = self.sources[e.file as usize].name();
                 let marker = [t.levels[2], t.levels[3], t.accent][e.file as usize % 3];
-                painter.circle_filled(p + vec2(232., 0.), 2.8, marker);
-                paint(ui, p + vec2(242., 0.), name, t.muted, 13., false, x - 248.);
+                painter.circle_filled(p + vec2(source_x + 2., 0.), 2.8, marker);
+                paint(
+                    ui,
+                    p + vec2(source_x + 12., 0.),
+                    &name,
+                    t.muted,
+                    13.,
+                    false,
+                    x - source_x - 18.,
+                );
                 if let Some(raw) = self.cache.get(&e) {
                     let msg = parse(raw).message;
                     let mut preview: String =
@@ -844,7 +1023,31 @@ impl App {
                 } else {
                     missing.push(e)
                 }
-                res.on_hover_cursor(CursorIcon::PointingHand);
+                accessible(
+                    ui,
+                    &res,
+                    || {
+                        let msg = self
+                            .cache
+                            .get(&e)
+                            .map(|raw| parse(raw).message.chars().take(240).collect::<String>())
+                            .unwrap_or_default();
+                        format!(
+                            "{name}, {}, {}, {msg}{}",
+                            e.time(),
+                            LEVELS[lv],
+                            if saved { ", bookmarked" } else { "" }
+                        )
+                    },
+                    t,
+                );
+                let over_source = res
+                    .hover_pos()
+                    .is_some_and(|at| (source_x - 6. ..x).contains(&(at.x - p.x)));
+                let res = res.on_hover_cursor(CursorIcon::PointingHand);
+                if over_source {
+                    res.on_hover_text(self.sources[e.file as usize].path.display().to_string());
+                }
             }
         });
         if let Some(e) = self.selected.and_then(|i| idx.events.get(i))
@@ -891,15 +1094,13 @@ impl App {
                         LEVELS[e.level as usize].to_uppercase(),
                         t.levels[e.level as usize],
                     ));
-                    ui.add(Label::new(txt(
-                        self.sources[e.file as usize]
-                            .name()
-                            .chars()
-                            .take(19)
-                            .collect::<String>(),
-                        t.fg,
-                    )))
-                    .on_hover_text(self.sources[e.file as usize].path.display().to_string());
+                    let src = &self.sources[e.file as usize];
+                    let name_space = (ui.available_width() - 490.).clamp(72., 180.);
+                    ui.add_sized(
+                        [name_space, 20.],
+                        Label::new(txt(src.name(), t.fg)).truncate(),
+                    )
+                    .on_hover_text(src.path.display().to_string());
                     ui.label(txt(e.time(), t.muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if button(ui, "×", t, false).clicked() {

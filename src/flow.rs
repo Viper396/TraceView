@@ -288,6 +288,7 @@ fn collect(
     let mut limited = false;
     let mut events: Vec<Fact> = vec![];
     let mut truncated = false;
+    let mut latest = std::collections::BinaryHeap::<((i64, usize, u64), usize)>::new();
     let mut wanted = target;
     let discover = wanted.is_some();
     for _ in 0..2 {
@@ -300,7 +301,7 @@ fn collect(
             let mut pos = 0;
             let mut buf = vec![];
             let mut time = i64::MIN;
-            let mut linked = false;
+            let mut linked = None::<usize>;
             loop {
                 if stop() {
                     return Err("Cancelled".into());
@@ -313,7 +314,8 @@ fn collect(
                 pos += len;
                 let text = String::from_utf8_lossy(&buf);
                 if start > 0 && continuation(&text) {
-                    if linked && let Some(last) = events.last_mut() {
+                    if let Some(slot) = linked {
+                        let last = &mut events[slot];
                         let remaining = 1200usize.saturating_sub(last.detail.len());
                         if remaining > 1 {
                             last.detail.push('\n');
@@ -323,7 +325,7 @@ fn collect(
                     }
                     continue;
                 }
-                linked = false;
+                linked = None::<usize>;
                 let p = parse(&text);
                 time = p.time.unwrap_or(time);
                 let Some(id) = p.trace.clone().filter(|v| !v.is_empty() && v.len() <= 256) else {
@@ -344,10 +346,18 @@ fn collect(
                     if &id != key {
                         continue;
                     }
-                    if events.len() >= 4096 {
+                    // Keep the earliest records, even when a later source starts earlier.
+                    let order = (time, i, start);
+                    let slot = if events.len() == 4096 {
                         truncated = true;
-                        break;
-                    }
+                        if order >= latest.peek().unwrap().0 {
+                            continue;
+                        }
+                        latest.pop().unwrap().1
+                    } else {
+                        events.len()
+                    };
+                    latest.push((order, slot));
                     let event = Event {
                         file: i as u16,
                         start,
@@ -356,12 +366,14 @@ fn collect(
                         dated: p.time.is_some(),
                         level: p.level,
                     };
-                    events.push(Fact::new(p, event, s));
-                    linked = true;
+                    let fact = Fact::new(p, event, s);
+                    if slot == events.len() {
+                        events.push(fact)
+                    } else {
+                        events[slot] = fact
+                    }
+                    linked = Some(slot);
                 }
-            }
-            if truncated {
-                break;
             }
         }
         if wanted.is_some() {
@@ -478,5 +490,22 @@ mod tests {
         let g = collect(&[src], None, || false).unwrap().graph.unwrap();
         assert!(g.bounds().is_none());
         assert!(!g.summary().contains("time range"));
+    }
+
+    #[test]
+    fn cap_across_files() {
+        let source = |text: String| Source {
+            path: "sample".into(),
+            sample: Some(text.into_bytes().into()),
+        };
+        let late = source("12:00:00 INFO trace_id=t service=worker ok\n".repeat(4097));
+        let early=source("11:00:00 ERROR trace_id=t service=gateway failed\n10:00:00 WARN trace_id=another other\n".into());
+        let r = collect(&[late, early], Some("t".into()), || false).unwrap();
+        let g = r.graph.unwrap();
+        assert_eq!(g.events.len(), 4096);
+        assert!(g.truncated);
+        assert_eq!(g.events[0].event.file, 1);
+        assert_eq!(r.catalog.len(), 2);
+        assert_eq!(r.catalog[0].1, 1);
     }
 }

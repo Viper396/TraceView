@@ -13,8 +13,7 @@ jobs:
       - run: rustup default stable
       - run: rustup component add rustfmt
       - run: cargo fmt --check
-      - run: cargo build --locked --release
-      - run: cargo test --locked --release -- --include-ignored
+      - run: ./scripts/Build-Release.ps1 -Test
       - name: Prepare standalone executable
         run: Copy-Item target/release/traceview.exe TraceView.exe
       - uses: actions/upload-artifact@v4

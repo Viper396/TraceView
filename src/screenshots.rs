@@ -15,6 +15,20 @@ impl App {
         if self.busy || self.flow.busy() {
             return;
         }
+        let compact = std::env::args_os()
+            .nth(2)
+            .is_some_and(|arg| arg == "--minimum");
+        let dir = if compact {
+            "target/minimum"
+        } else {
+            "assets/screenshots"
+        };
+        if compact {
+            ctx.set_pixels_per_point(1.5);
+            if self.shots.frames == 2 {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(900., 580.)));
+            }
+        }
         let names = ["trace-flow", "trace-timeline", "event-stream"];
         if self.shots.step >= names.len() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -38,9 +52,9 @@ impl App {
                     .flat_map(|c| c.to_srgba_unmultiplied())
                     .collect(),
             };
-            std::fs::create_dir_all("assets/screenshots").unwrap();
+            std::fs::create_dir_all(dir).unwrap();
             std::fs::write(
-                format!("assets/screenshots/{}.png", names[self.shots.step]),
+                format!("{dir}/{}.png", names[self.shots.step]),
                 data.to_png_bytes().unwrap(),
             )
             .unwrap();

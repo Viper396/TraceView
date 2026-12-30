@@ -6,6 +6,8 @@ mod flow;
 mod parse;
 #[cfg(feature = "readme-shots")]
 mod screenshots;
+#[cfg(test)]
+mod ui_checks;
 mod view;
 use eframe::egui::*;
 use engine::Event;
@@ -26,7 +28,43 @@ fn capturing() -> bool {
             .nth(1)
             .is_some_and(|s| s == "--readme-shots")
 }
+const PANIC_MESSAGE: &str =
+    "TraceView encountered an unexpected error. Restart the app and reopen your logs.";
+fn notify(message: &str) {
+    static SHOWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SHOWING.swap(true, Ordering::SeqCst) {
+        rfd::MessageDialog::new()
+            .set_title("TraceView error")
+            .set_level(rfd::MessageLevel::Error)
+            .set_description(message)
+            .show();
+    }
+}
+fn launch(run: impl FnOnce() -> eframe::Result<()>, notify: impl Fn(&str)) -> eframe::Result<()> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            notify(&format!(
+                "TraceView could not open the display. Check OpenGL support and your graphics driver.\n\n{e}"
+            ));
+            Err(e)
+        }
+        Err(payload) => {
+            notify(PANIC_MESSAGE);
+            std::panic::resume_unwind(payload)
+        }
+    }
+}
 fn main() -> eframe::Result<()> {
+    // Show the dialog before unwinding, including worker failures and OS callbacks.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        notify(PANIC_MESSAGE)
+    }));
+    launch(run, notify)
+}
+fn run() -> eframe::Result<()> {
     let viewport = ViewportBuilder::default()
         .with_transparent(true)
         .with_inner_size([1280., 820.])
@@ -69,6 +107,8 @@ struct App {
     flow: flow::Flow,
     raw: bool,
     help: bool,
+    confirm_close: bool,
+    columns: [f32; 3],
     notice: String,
     focus: bool,
     load_tx: mpsc::Sender<(Vec<PathBuf>, String)>,
@@ -126,6 +166,8 @@ impl App {
             flow: Default::default(),
             raw: false,
             help: false,
+            confirm_close: false,
+            columns: [0.; 3],
             notice: String::new(),
             focus: false,
             load_tx,
@@ -331,7 +373,6 @@ impl App {
                     self.jump = self.selected.or(Some(0));
                 }
                 if self.tailing {
-                    self.flow = Default::default();
                     self.epoch += 1;
                     self.cache.clear();
                     self.requested.clear();
@@ -372,6 +413,40 @@ impl App {
         let key = |k| ctx.input(|i| i.key_pressed(k));
         let cmd = ctx.input(|i| i.modifiers.command);
         let shift = ctx.input(|i| i.modifiers.shift);
+        if self.confirm_close {
+            return;
+        }
+        if key(Key::Escape) {
+            if ctx.memory(|m| m.any_popup_open()) {
+                return;
+            }
+            if self.settings
+                && ctx
+                    .top_layer_id()
+                    .is_some_and(|layer| layer.id == eframe::egui::Id::new("appearance"))
+            {
+                self.settings = false;
+                return;
+            }
+            if self.help {
+                self.help = false;
+                return;
+            }
+            if self.settings {
+                self.settings = false;
+                return;
+            }
+            if !self.notice.is_empty() {
+                self.notice.clear();
+                return;
+            }
+            if self.flow.open {
+                self.flow.open = false;
+                return;
+            }
+            self.selected = None;
+            return;
+        }
         if key(Key::F1) {
             self.help = !self.help
         }
@@ -387,23 +462,10 @@ impl App {
             self.help = false;
             self.focus = true
         }
-        if key(Key::Escape) {
-            if self.settings {
-                self.settings = false;
-                return;
-            }
-            if self.flow.open {
-                self.flow.open = false;
-                return;
-            }
-            self.selected = None;
-            self.help = false;
-            self.notice.clear()
-        }
         if cmd && key(Key::T) && !self.sources.is_empty() {
             self.open_flow(None, ctx)
         }
-        if self.flow.open || self.settings {
+        if self.flow.open || self.settings || self.help {
             return;
         }
         if key(Key::F3) {
@@ -418,7 +480,7 @@ impl App {
             self.selected = None;
             self.refresh(false)
         }
-        if ctx.wants_keyboard_input() {
+        if ctx.memory(|m| m.has_focus(eframe::egui::Id::new("global_search"))) {
             return;
         }
         if key(Key::ArrowDown) {
@@ -441,8 +503,7 @@ impl App {
             if cmd && key(Key::B) {
                 self.mark(e)
             }
-            if cmd
-                && key(Key::C)
+            if (cmd && key(Key::C) || ctx.input(|i| i.events.contains(&eframe::egui::Event::Copy)))
                 && let Some(s) = self.cache.get(&e)
             {
                 ctx.copy_text(s.clone())
@@ -525,5 +586,118 @@ mod ui_tests {
         app.prefs.opacity = 85;
         app.prefs.motion = false;
         assert!(!draw(&mut app, input).shapes.is_empty());
+    }
+
+    #[test]
+    fn copy_event() {
+        let ctx = Context::default();
+        let mut app = App::new(ctx.clone());
+        app.flow.open = false;
+        let e = Event {
+            file: 0,
+            start: 0,
+            size: 4,
+            level: 2,
+            sort: 0,
+            dated: false,
+        };
+        Arc::make_mut(&mut app.index).events.push(e);
+        app.selected = Some(0);
+        app.cache.insert(e, "line".into());
+        let output = ctx.run(
+            RawInput {
+                events: vec![eframe::egui::Event::Copy],
+                ..Default::default()
+            },
+            |ctx| app.keys(ctx),
+        );
+        assert!(
+            output
+                .platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c,OutputCommand::CopyText(s) if s=="line"))
+        );
+    }
+
+    #[test]
+    fn follow_preserves_flow() {
+        let ctx = Context::default();
+        let mut app = App::new(ctx.clone());
+        let wait = |app: &mut App| {
+            let start = Instant::now();
+            while app.flow.busy() || app.busy {
+                app.flow.poll();
+                app.poll(&ctx);
+                assert!(start.elapsed() < Duration::from_secs(8));
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        };
+        wait(&mut app);
+        let id = app.flow.graph.as_ref().unwrap().id.clone();
+        let catalog = app.flow.catalog.clone();
+        let before = app.index.events.len();
+        let mut data = app.sources[0].sample.clone().unwrap().to_vec();
+        data.extend(b"INFO appended\n");
+        app.sources[0].sample = Some(data.into());
+        app.follow = true;
+        app.refresh(true);
+        wait(&mut app);
+        assert_eq!(app.index.events.len(), before + 1);
+        assert!(app.flow.open);
+        assert_eq!(app.flow.catalog, catalog);
+        assert_eq!(app.flow.graph.as_ref().unwrap().id, id);
+    }
+
+    #[test]
+    fn trace_input_outline() {
+        let ctx = Context::default();
+        let mut app = App::new(ctx.clone());
+        app.prefs = Default::default();
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 700.))),
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                Shape::Text(s) if s.galley.text().contains("Find or enter") => Some(s.pos),
+                _ => None,
+            })
+            .unwrap();
+        assert!(output.shapes.iter().any(|item|matches!(&item.shape,Shape::Rect(r) if r.rect.contains(pos)&&r.rect.width()<300.&&r.stroke.width==1.&&r.stroke.color.a()>0)));
+    }
+
+    #[test]
+    fn accesskit_enabled() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        assert!(
+            ctx.run(Default::default(), |_| {})
+                .platform_output
+                .accesskit_update
+                .is_some()
+        );
+    }
+    #[test]
+    fn render_error_dialog() {
+        let shown = std::cell::Cell::new(false);
+        let r = launch(
+            || Err(eframe::Error::AppCreation("OpenGL unavailable".into())),
+            |msg| shown.set(msg.contains("OpenGL") && msg.contains('\n')),
+        );
+        assert!(r.is_err() && shown.get());
+    }
+    #[test]
+    fn panic_dialog() {
+        let shown = std::cell::Cell::new(false);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            launch(|| panic!("test only"), |msg| shown.set(!msg.is_empty()))
+        }));
+        assert!(shown.get());
     }
 }

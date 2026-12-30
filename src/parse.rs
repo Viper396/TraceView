@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{DateTime, Datelike, NaiveDateTime, NaiveTime, Timelike, Utc};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -18,13 +18,47 @@ static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static SYSLOG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([A-Za-z]{3} +\d{1,2} \d\d:\d\d:\d\d)(?:\s|$)").unwrap());
+static LOGFMT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:^|\s)([\w.]+)=(?:"((?:\\.|[^"\\])*)"|([^\s"]+))"#).unwrap()
+});
+fn logfmt(line: &str) -> (Option<i64>, Option<&str>) {
+    let mut time = None;
+    let mut level = None;
+    for c in LOGFMT.captures_iter(line) {
+        let Some(value) = c.get(2).or_else(|| c.get(3)).map(|v| v.as_str()) else {
+            continue;
+        };
+        match &c[1] {
+            "level" | "severity" => level = Some(value),
+            "time" | "timestamp" | "ts" => time = timestamp(value),
+            _ => {}
+        }
+    }
+    (time, level)
+}
 static LEVEL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(error|err|fatal|panic|critical|exception|warn(?:ing)?|info|debug|trace)\b")
-        .unwrap()
+    Regex::new(r"(?i)^\[?(error|err|fatal|panic|crit(?:ical)?|severe|exception|warn(?:ing)?|notice|info|debug|trace)(?:\]|:|\s|$)").unwrap()
 });
+static EXCEPTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[\w.]+(?:Exception|Error):").unwrap());
 static TRACE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:trace_?id|request_?id|correlation_?id)[=: ]+([\w.-]+)").unwrap()
+    Regex::new(r#"(?i)\b(?:trace[._]?id|x-request-id|request_?id|correlation_?id)"?(?:\s*[=:]\s*|\s+)"?([\w.-]+)"#).unwrap()
 });
+static PARENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\btraceparent"?\s*[:=]\s*"?([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}(?:[\s",}]|$)"#).unwrap()
+});
+fn parent_id(line: &str) -> Option<String> {
+    let c = PARENT.captures(line)?;
+    if c[1].eq_ignore_ascii_case("ff")
+        || c[2].trim_matches('0').is_empty()
+        || c[3].trim_matches('0').is_empty()
+    {
+        return None;
+    }
+    Some(c[2].to_ascii_lowercase())
+}
 static HTTP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?:HTTP/[\d.]+" |status=)([45])\d\d\b"#).unwrap());
 
@@ -40,8 +74,21 @@ fn timestamp(s: &str) -> Option<i64> {
         return Some(t.timestamp_millis());
     }
     let s = s.replace('T', " ").replace(',', ".");
+    if let Ok(t) = DateTime::parse_from_str(&s, "%F %T%.f%z") {
+        return Some(t.timestamp_millis());
+    }
     if let Ok(t) = NaiveDateTime::parse_from_str(&s, "%F %T%.f") {
         return Some(t.and_utc().timestamp_millis());
+    }
+    if s.get(2..3) == Some(":")
+        && s.get(8..)
+            .is_some_and(|tail| tail.contains(['+', '-', 'Z']))
+    {
+        let dated = format!("1970-01-01 {s}");
+        return DateTime::parse_from_str(&dated, "%F %T%.f%z")
+            .or_else(|_| DateTime::parse_from_rfc3339(&dated))
+            .ok()
+            .map(|t| t.timestamp_millis().rem_euclid(86_400_000));
     }
     NaiveTime::parse_from_str(&s, "%T%.f")
         .ok()
@@ -67,18 +114,21 @@ pub fn parse(raw: &str) -> Parsed {
         .then(|| serde_json::from_str(line).ok())
         .flatten();
     let field = |keys: &[&str]| keys.iter().find_map(|k| json.as_ref()?.get(k)?.as_str());
-    let trace = field(&[
-        "trace_id",
-        "traceId",
-        "traceID",
-        "trace.id",
-        "request_id",
-        "requestId",
-        "correlation_id",
-        "correlationId",
-    ])
-    .map(str::to_owned)
-    .or_else(|| TRACE.captures(line).map(|c| c[1].to_owned()));
+    let trace = field(&["trace_id", "traceId", "traceID", "trace.id"])
+        .map(str::to_owned)
+        .or_else(|| parent_id(line))
+        .or_else(|| {
+            field(&[
+                "X-Request-ID",
+                "x-request-id",
+                "request_id",
+                "requestId",
+                "correlation_id",
+                "correlationId",
+            ])
+            .map(str::to_owned)
+        })
+        .or_else(|| TRACE.captures(line).map(|c| c[1].to_owned()));
     let mut msg = field(&["message", "msg", "text", "log"]).unwrap_or(line);
     let mut time = field(&["timestamp", "time", "@timestamp", "ts"])
         .and_then(timestamp)
@@ -93,31 +143,53 @@ pub fn parse(raw: &str) -> Parsed {
         time = timestamp(&c[1]);
         msg = msg[c.get(0).unwrap().end()..].trim_start()
     }
-    let sev = field(&["level", "severity", "log.level", "levelname"]);
-    let numeric = json.as_ref().and_then(|v| v["level"].as_i64());
-    let token = if numeric.is_some() {
-        None
-    } else {
-        LEVEL.find(sev.unwrap_or(msg))
-    };
-    if json.is_none()
-        && let Some(m) = token
-        && m.start() <= 1
-        && msg[..m.start()].trim_matches('[').is_empty()
-    {
-        msg = msg[m.end()..].trim_start_matches([']', ':', ' ', '-'])
+    if json.is_none() && time.is_none() {
+        if let Some(c) = SYSLOG.captures(msg) {
+            let year = DateTime::<Utc>::from(std::time::SystemTime::now()).year();
+            if let Ok(dt) =
+                NaiveDateTime::parse_from_str(&format!("{year} {}", &c[1]), "%Y %b %e %T")
+            {
+                time = Some(dt.and_utc().timestamp_millis());
+                msg = msg[c.get(0).unwrap().end()..].trim_start();
+            }
+        }
     }
-    let level = match token.map(|m| m.as_str().to_ascii_lowercase()).as_deref() {
-        Some("info") => 2,
+    let (log_time, log_level) = if json.is_none() && msg.contains('=') {
+        logfmt(msg)
+    } else {
+        (None, None)
+    };
+    time = time.or(log_time);
+    let sev = field(&["level", "severity", "log.level", "levelname"]).or(log_level);
+    let numeric = json.as_ref().and_then(|v| v["level"].as_i64());
+    let prefix = if json.is_none()
+        && sev.is_none()
+        && !msg
+            .get(..8)
+            .is_some_and(|v| v.eq_ignore_ascii_case("trace id"))
+    {
+        LEVEL.captures(msg)
+    } else {
+        None
+    };
+    let token = sev.or_else(|| prefix.as_ref()?.get(1).map(|m| m.as_str()));
+    if let Some(c) = prefix {
+        msg = msg[c.get(0).unwrap().end()..].trim_start_matches([':', ' ', '-']);
+    }
+    let level = match token.map(str::to_ascii_lowercase).as_deref() {
+        Some("info" | "notice") => 2,
         Some("debug" | "trace") => 3,
         Some("warn" | "warning") => 1,
-        Some(_) => 0,
+        Some(
+            "crit" | "critical" | "severe" | "panic" | "exception" | "error" | "err" | "fatal",
+        ) => 0,
+        Some(_) => 4,
         None => match numeric {
             Some(50..) => 0,
             Some(40..) => 1,
             Some(30..) => 2,
             Some(_) => 3,
-            None if msg.contains("Exception:") || msg.contains("Error:") => 0,
+            None if json.is_none() && EXCEPTION.is_match(msg) => 0,
             None => HTTP
                 .captures(msg)
                 .map_or(4, |c| if &c[1] == "5" { 0 } else { 1 }),
@@ -149,5 +221,83 @@ mod tests {
         );
         assert_eq!(parse("GET / HTTP/1.1\" 503 20").level, 0);
         assert_eq!(parse("{broken").level, 4);
+    }
+
+    #[test]
+    fn prefix_severity() {
+        for x in [
+            "trace id missing",
+            "no error found",
+            "saw Error: again",
+            "user requested debug logs",
+            r#"{"message":"ERROR budget"}"#,
+        ] {
+            assert_eq!(parse(x).level, 4, "{x}")
+        }
+        for (s, n) in [
+            ("CRIT", 0),
+            ("[SEVERE]", 0),
+            ("NOTICE", 2),
+            ("TRACE start", 3),
+            ("level=warn msg=test", 1),
+            ("12:00:00 [INFO] error", 2),
+            ("ValueError: bad", 0),
+        ] {
+            assert_eq!(parse(s).level, n, "{s}")
+        }
+    }
+
+    #[test]
+    fn timestamp_formats() {
+        for s in [
+            "2026-12-30T15:30:00+0530 INFO ok",
+            "2026-12-30 15:30:00+0530 INFO ok",
+            r#"service=api time="2026-12-30T15:30:00+05:30" level=info"#,
+            "Dec 30 10:00:00 host svc: ready",
+            "Dec  3 10:00:00 host svc: ready",
+        ] {
+            assert_eq!(
+                parse(s).time.map(clock).as_deref(),
+                Some("10:00:00.000"),
+                "{s}"
+            )
+        }
+    }
+
+    #[test]
+    fn trace_headers() {
+        for (s, id) in [
+            ("GET / X-Request-ID: my-r1", "my-r1"),
+            (r#"INFO body {"trace_id":"x"}"#, "x"),
+            (r#"{"X-Request-ID":"abcdef"}"#, "abcdef"),
+            (
+                "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                "4bf92f3577b34da6a3ce929d0e0e4736",
+            ),
+            (
+                r#"{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}"#,
+                "4bf92f3577b34da6a3ce929d0e0e4736",
+            ),
+        ] {
+            assert_eq!(parse(s).trace.as_deref(), Some(id), "{s}")
+        }
+        assert!(
+            parse("traceparent: 00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+                .trace
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn logfmt_literals() {
+        assert_eq!(
+            parse(r#"time="2026-12-30T15:30:00+0530" msg="retry level=error later""#).level,
+            4
+        );
+        assert_eq!(parse(r#"level=notice msg="test""#).level, 2);
+        assert_eq!(
+            parse("15:30:00+0530 INFO ok").time.map(clock).as_deref(),
+            Some("10:00:00.000")
+        );
     }
 }
