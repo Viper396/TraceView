@@ -15,3 +15,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo build --locked --release
       - run: cargo test --locked --release -- --include-ignored
+      - name: Prepare standalone executable
+        run: Copy-Item target/release/traceview.exe TraceView.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TraceView-windows-x64
+          path: TraceView.exe
+          if-no-files-found: error

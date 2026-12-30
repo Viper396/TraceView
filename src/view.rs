@@ -199,14 +199,18 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(5.);
-                    let (r, _) = ui.allocate_exact_size(vec2(29., 31.), Sense::hover());
-                    for (i, h) in [4., 10., 6., 13., 4.].into_iter().enumerate() {
-                        let p = r.center() + vec2((i as f32 - 2.) * 5.5, 0.);
-                        ui.painter().line_segment(
-                            [p - vec2(0., h), p + vec2(0., h)],
-                            Stroke::new(3_f32, t.accent),
-                        );
-                    }
+                    let mark = self.logo.get_or_insert_with(|| {
+                        let data = logo();
+                        ctx.load_texture(
+                            "traceview-logo",
+                            ColorImage::from_rgba_unmultiplied(
+                                [data.width as usize, data.height as usize],
+                                &data.rgba,
+                            ),
+                            TextureOptions::LINEAR,
+                        )
+                    });
+                    ui.image((mark.id(), vec2(34., 34.)));
                     ui.label(RichText::new("TraceView").strong().size(21.));
                     ui.add_space(33.);
                     if button(ui, "+  Open files", t, true)

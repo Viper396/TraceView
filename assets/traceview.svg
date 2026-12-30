@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>TraceView</title>
+  <rect x="4" y="4" width="248" height="248" rx="58" fill="#111b30" stroke="#334963" stroke-width="6"/>
+  <path d="M36 132H70L102 59L149 194L184 111H220" fill="none" stroke="#58e0ca" stroke-linecap="round" stroke-linejoin="round" stroke-width="23"/>
+  <path d="M149 194L184 111H220" fill="none" stroke="#79baff" stroke-linecap="round" stroke-linejoin="round" stroke-width="23"/>
+  <circle cx="149" cy="194" r="22" fill="#f0faff"/>
+  <circle cx="149" cy="194" r="9" fill="#111b30"/>
+  <circle cx="102" cy="59" r="16" fill="#58e0ca"/>
+</svg>

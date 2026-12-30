@@ -14,30 +14,16 @@ use std::{
     sync::{Arc, atomic::Ordering, mpsc},
     time::{Duration, Instant},
 };
+fn logo() -> IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/traceview.png"))
+        .expect("valid embedded TraceView logo")
+}
 fn main() -> eframe::Result<()> {
-    let mut icon = vec![0; 64 * 64 * 4];
-    for y in 0..64 {
-        for x in 0..64 {
-            let i = (y * 64 + x) * 4;
-            let h = [8, 19, 12, 23, 7][(x / 13).min(4)];
-            icon[i..i + 4].copy_from_slice(
-                if (x % 13 >= 3 && x % 13 <= 9) && (y as i32 - 32).abs() < h {
-                    &[87, 226, 186, 255]
-                } else {
-                    &[18, 24, 32, 255]
-                },
-            );
-        }
-    }
     let viewport = ViewportBuilder::default()
         .with_transparent(true)
         .with_inner_size([1280., 820.])
         .with_min_inner_size([900., 580.])
-        .with_icon(IconData {
-            rgba: icon,
-            width: 64,
-            height: 64,
-        });
+        .with_icon(logo());
     eframe::run_native(
         "TraceView",
         eframe::NativeOptions {
@@ -48,6 +34,7 @@ fn main() -> eframe::Result<()> {
     )
 }
 struct App {
+    logo: Option<TextureHandle>,
     sources: Vec<Source>,
     index: Arc<Index>,
     full: Option<Arc<Index>>,
@@ -102,6 +89,7 @@ impl App {
         let (page_tx, page_rx) = pages(ctx.clone());
         let (load_tx, load_rx) = mpsc::channel();
         let mut a = Self {
+            logo: None,
             sources: vec![],
             index: Default::default(),
             full: None,

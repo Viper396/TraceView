@@ -1,3 +1,5 @@
+<img src="assets/traceview.png" width="96" alt="TraceView logo">
+
 # TraceView
 
 TraceView is a local desktop log viewer written in Rust. Open several files, find a failing request and follow its path through services. No account, server, telemetry or network connection is required to use the app.
