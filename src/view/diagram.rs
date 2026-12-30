@@ -121,6 +121,18 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading("Trace flow");
             ui.add_space(8.);
+            let label = if self.flow.timeline {
+                "Show diagram"
+            } else {
+                "Timeline"
+            };
+            if self.flow.graph.is_some()
+                && button(ui, label, t, self.flow.timeline)
+                    .on_hover_text("Switch between the component diagram and event timing")
+                    .clicked()
+            {
+                self.flow.timeline = !self.flow.timeline;
+            }
             if button(ui, "Event stream", t, false).clicked() {
                 self.flow.open = false
             }
@@ -131,11 +143,22 @@ impl App {
                     self.flow
                         .start(self.sources.clone(), None, ui.ctx().clone())
                 }
-                ui.label(txt(format!("{} traces", self.flow.catalog.len()), t.muted));
+                let tip = "Copies trace ID, counts and up to 25 issues. Check for sensitive data.";
+                if let Some(g) = &self.flow.graph
+                    && button(ui, "Copy report", t, false)
+                        .on_hover_text(tip)
+                        .clicked()
+                {
+                    ui.ctx().copy_text(g.summary());
+                    self.notice = "Trace report copied. Review messages before sharing.".into();
+                }
+                if ui.available_width() > 100. {
+                    ui.label(txt(format!("{} traces", self.flow.catalog.len()), t.muted));
+                }
             });
         });
         ui.add_space(8.);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let res = ui.add(
                 TextEdit::singleline(&mut self.flow.query)
                     .hint_text("Find or enter a trace ID")
@@ -160,13 +183,18 @@ impl App {
                         .collect::<String>(),
                 )
                 .show_ui(ui, |ui| {
+                    let mut any = false;
                     for (id, n) in self
                         .flow
                         .catalog
                         .iter()
-                        .filter(|(id, _)| id.contains(self.flow.query.trim()))
+                        .filter(|(id, n)| {
+                            (!self.flow.failed_only || *n > 0)
+                                && id.contains(self.flow.query.trim())
+                        })
                         .take(150)
                     {
+                        any = true;
                         if ui
                             .selectable_label(
                                 self.flow.graph.as_ref().is_some_and(|g| g.id == *id),
@@ -181,7 +209,12 @@ impl App {
                             *load = Some(id.clone())
                         }
                     }
+                    if !any {
+                        ui.label("No matching traces");
+                    }
                 });
+            ui.checkbox(&mut self.flow.failed_only, "Errors only")
+                .on_hover_text("Only show trace IDs with recorded errors in the picker");
         });
         ui.add_space(6.);
         if self.flow.busy() {
@@ -206,7 +239,9 @@ impl App {
         };
         ui.horizontal_wrapped(|ui| {
             ui.label(small(
-                if g.inferred {
+                if self.flow.timeline {
+                    "Observed events"
+                } else if g.inferred {
                     "First appearance order   /   Calls unverified"
                 } else {
                     "Parent span links"
@@ -221,6 +256,10 @@ impl App {
                 ),
                 t.muted,
             ));
+            if let Some((a, b)) = g.bounds() {
+                ui.label(small(format!("   /    {} ms observed", b - a), t.muted))
+                    .on_hover_text("Elapsed time between the first and last timestamped events");
+            }
             if self.flow.limited {
                 ui.label(small("First 5,000 IDs indexed", t.levels[1]));
             }
@@ -239,6 +278,10 @@ impl App {
             .corner_radius(12)
             .inner_margin(6)
             .show(ui, |ui| {
+                if self.flow.timeline {
+                    timeline(ui, g, &mut self.flow.selected, h, t, reveal);
+                    return;
+                }
                 ScrollArea::both()
                     .id_salt(("graph", &g.id))
                     .max_height(h)
@@ -534,4 +577,197 @@ fn canvas(ui: &mut Ui, g: &Graph, selected: &mut usize, h: f32, t: Theme, motion
         res.on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(&n.name);
     }
+}
+
+fn timeline(
+    ui: &mut Ui,
+    g: &Graph,
+    selected: &mut usize,
+    height: f32,
+    t: Theme,
+    reveal: &mut Option<engine::Id>,
+) {
+    let timed = g
+        .bounds()
+        .filter(|(a, b)| a < b && g.events.iter().all(|f| f.event.dated));
+    let map = |i: usize| match timed {
+        Some((a, b)) => (g.events[i].event.sort - a) as f32 / (b - a) as f32,
+        None => i as f32 / (g.events.len() - 1).max(1) as f32,
+    };
+    let lane = ((height - 38.) / g.nodes.len() as f32).clamp(44., 62.);
+    ScrollArea::vertical()
+        .id_salt(("lanes", &g.id))
+        .max_height(height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let (r, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), 38. + lane * g.nodes.len() as f32),
+                Sense::hover(),
+            );
+            let p = ui.painter_at(r);
+            let start = r.left() + 171.;
+            let width = r.right() - start - 40.;
+            let x = |ratio: f32| start + ratio * width;
+            paint(
+                ui,
+                r.min + vec2(12., 17.),
+                if timed.is_some() {
+                    "ELAPSED TIME"
+                } else {
+                    "EVENT ORDER"
+                },
+                t.muted,
+                12.,
+                false,
+                145.,
+            );
+            for i in 0..=4 {
+                let ratio = i as f32 / 4.;
+                let label = match timed {
+                    Some((a, b)) => format!("{} ms", (b - a) * i / 4),
+                    None => format!("#{}", 1 + (g.events.len() - 1) * i as usize / 4),
+                };
+                p.text(
+                    pos2(x(ratio), r.top() + 17.),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::monospace(12.),
+                    t.muted,
+                );
+                p.vline(
+                    x(ratio),
+                    r.top() + 34. ..=r.bottom(),
+                    Stroke::new(1_f32, t.line),
+                );
+            }
+            for (row, node) in g.nodes.iter().enumerate() {
+                let rect = Rect::from_min_size(
+                    r.min + vec2(0., 35. + row as f32 * lane),
+                    vec2(r.width(), lane - 4.),
+                );
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let res = ui.interact(rect, ui.id().with(("lane", row)), Sense::click());
+                let y = rect.center().y;
+                if *selected == row || res.hovered() {
+                    p.rect_filled(rect, 7, if *selected == row { t.sel } else { t.raised });
+                }
+                paint(
+                    ui,
+                    rect.left_center() + vec2(12., -8.),
+                    &node.name,
+                    t.fg,
+                    14.,
+                    false,
+                    142.,
+                );
+                paint(
+                    ui,
+                    rect.left_center() + vec2(12., 10.),
+                    count(node.counts.iter().sum(), "event"),
+                    t.muted,
+                    12.,
+                    false,
+                    142.,
+                );
+                let points: Vec<_> = g
+                    .events
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.component == node.name)
+                    .collect();
+                let left = x(map(points.first().unwrap().0));
+                let right = x(map(points.last().unwrap().0));
+                p.hline(start..=x(1.), y, Stroke::new(1_f32, t.line));
+                p.hline(
+                    left..=right,
+                    y,
+                    Stroke::new(3_f32, t.accent.gamma_multiply(0.55)),
+                );
+                let mut hit = None;
+                let mut distance = 11.;
+                for (i, f) in points {
+                    let at = pos2(x(map(i)), y);
+                    let col = t.levels[f.event.level as usize];
+                    let radius = if f.event.level <= 1 { 6.5 } else { 5. };
+                    if f.event.level == 0 {
+                        p.circle_filled(at, 12., col.gamma_multiply(0.22));
+                    }
+                    p.circle_filled(at, radius + 1.5, t.bg);
+                    p.circle_filled(at, radius, col);
+                    if let Some(pos) = res.hover_pos()
+                        && pos.distance(at) < distance
+                    {
+                        distance = pos.distance(at);
+                        hit = Some((at, f));
+                    }
+                }
+                if res.clicked() {
+                    *selected = row;
+                    if let Some((_, f)) = hit {
+                        *reveal = Some(f.event.id())
+                    }
+                }
+                let res = res.on_hover_cursor(CursorIcon::PointingHand);
+                if let Some((at, f)) = hit {
+                    p.circle_stroke(at, 10., Stroke::new(1.5_f32, t.fg));
+                    res.on_hover_text(format!(
+                        "{}  •  {}\n{}\nClick to open event",
+                        f.event.time(),
+                        LEVELS[f.event.level as usize],
+                        f.message
+                    ));
+                } else {
+                    res.on_hover_text(format!("Inspect {}", node.name));
+                }
+            }
+        });
+}
+
+#[test]
+fn marker_opens_its_exact_source_event() {
+    let ctx = Context::default();
+    let mut flow = crate::flow::Flow::default();
+    flow.start(crate::demo::demo(), None, ctx.clone());
+    let start = Instant::now();
+    while flow.busy() {
+        flow.poll();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let graph = flow.graph.take().unwrap();
+    let mut selected = 3;
+    let mut reveal = None;
+    let mut pos = Pos2::ZERO;
+    for step in 0..3 {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 650.))),
+            ..Default::default()
+        };
+        if step > 0 {
+            input.events.push(eframe::egui::Event::PointerMoved(pos));
+            input.events.push(eframe::egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: step == 1,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                pos = ui.cursor().min + vec2(171., 64.);
+                timeline(
+                    ui,
+                    &graph,
+                    &mut selected,
+                    300.,
+                    Theme::new(false),
+                    &mut reveal,
+                );
+            });
+        });
+    }
+    assert_eq!(selected, 0);
+    assert_eq!(reveal, Some(graph.events[0].event.id()));
 }

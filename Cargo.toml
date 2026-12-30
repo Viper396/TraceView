@@ -1,8 +1,11 @@
 [package]
 name = "traceview"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
+
+[features]
+readme-shots = []
 
 [dependencies]
 eframe = { version = "0.31.1", default-features = false, features = ["glow","default_fonts","x11","wayland"] }

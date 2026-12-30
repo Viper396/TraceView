@@ -4,18 +4,33 @@
 
 TraceView is a local desktop log viewer written in Rust. Open several files, find a failing request and follow its path through services. No account, server, telemetry or network connection is required to use the app.
 
-## Try the sample
+[Windows releases](https://github.com/Viper396/TraceView/releases) · [Keyboard shortcuts](#keyboard-and-appearance) · [Build from source](#build-and-test)
 
-Start TraceView without arguments to open a synthetic checkout incident. The diagram selects **Payments** because it logged the first error. Select **PostgreSQL** to see its connection-pool warning, then choose **Open event** to return to the corresponding log entry. The warning alone doesn't establish why the payment timed out.
+![TraceView’s dark trace diagram links API gateway to Checkout, PostgreSQL and Payments. The selected Payments node shows a timeout and its stack.](assets/screenshots/trace-flow.png)
 
-**Open files**, **Open folder** or drag logs into the window to replace the sample. Later imports add sources. Folder import checks immediate children with log, txt, out, json, jsonl or ndjson extensions. You can also pass files and directories as command-line arguments.
+## Follow a failure across services
 
-## Investigate a request
+Launch TraceView without arguments to try the sample checkout incident shown above. **Payments** recorded a timeout. **API gateway** returned a 504. Select **PostgreSQL** to inspect its earlier connection-pool warning. The warning alone doesn't establish the cause of the timeout.
 
-1. Use **Ctrl+K** to search raw lines across the current sources. Toggle **Aa** for case sensitivity or **.*** for regular expressions. Click a severity or source to narrow the results.
-2. Press **F3** to inspect the next error. **Context** removes filters and returns to the selected event. **Raw** shows the original text for a JSON event.
-3. Choose **Trace flow** on an event with a trace ID. Alternatively, **Ctrl+T** opens the trace explorer. The picker ranks traces by error count. Enter a full, case-sensitive ID and choose **Draw** to load a specific trace.
-4. Select a component to inspect the first error or warning and the events recorded there. **Reload** refreshes the trace snapshot. Use **Follow** in the event stream to watch growing files.
+To investigate your own logs, drag files into the window or choose **Open files** or **Open folder**. The first import replaces the sample. Later imports add sources. You can also pass paths on the command line. Folder import checks immediate children with log, txt, out, json, jsonl or ndjson extensions.
+
+### Compare timing
+
+Press **Ctrl+T** to open the trace explorer. **Errors only** narrows the picker to traces with at least one error. You can also enter a full, case-sensitive ID and choose **Draw**.
+
+![TraceView’s light timeline plots 16 checkout events across four component rows over 6,231 milliseconds.](assets/screenshots/trace-timeline.png)
+
+Choose **Timeline** to see when each component logged an event. Hover over a dot to preview its message, click it to open the source event, or select the row to inspect the component. The line connects the first and last logged events. It doesn't measure how long the service was busy. When timestamps are missing or all equal, the horizontal axis shows event order.
+
+Use **Copy report** to put the trace ID, observed time range, component counts and up to 25 warning and error messages on the clipboard. Review messages for sensitive content before sharing. **Reload** refreshes the trace snapshot.
+
+### Inspect surrounding events
+
+![The event stream combines three files and shows the selected payment timeout, the 504 response, a rollback and a retry, with JSON details below.](assets/screenshots/event-stream.png)
+
+1. Press **Ctrl+K** to search raw lines across sources. Toggle **Aa** for case sensitivity or `.*` for regular expressions. Click a severity or source to narrow results.
+2. Press **F3** for the next error. Select **Context** to clear filters while keeping that event in view. Use **Raw** to see the original JSON text.
+3. Select **Trace flow** on an event with a trace ID to draw its diagram. Choose **Follow** in the event stream to watch growing files.
 
 ### How to read the graph
 

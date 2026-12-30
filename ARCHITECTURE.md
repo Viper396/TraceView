@@ -27,3 +27,13 @@ Memory varies with result count. The retained complete index, filtered index and
 ## Release checks
 
 Run formatting, a locked release build, then all tests including the generated disk fixture. Smoke-test with the synthetic incident and a user-owned, append-only log. Check search focus, flow selection, context navigation, malformed JSON, opacity on the target compositor and settings persistence. Validate on a clean Windows machine before distributing signed binaries.
+
+## Trace timing and reports
+
+Timeline markers refer to source IDs and byte offsets. Opening a marker follows the same reload and selection path as opening an event from the component inspector. A time axis requires timestamps on every event and a positive time range. Otherwise the view uses event order. Clock skew between services can affect the order.
+
+The report uses the in-memory graph snapshot. It copies the first line of up to 25 warning and error previews and flags omitted issues. Messages may contain sensitive data. No automatic redaction is performed.
+
+## Refreshing README images
+
+Run `cargo run --release --features readme-shots -- --readme-shots` from the project root. This developer mode ignores external input and file paths, renders only the bundled fixture, writes three PNGs under `assets/screenshots` and closes. Build the release executable without the capture feature.

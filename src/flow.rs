@@ -16,6 +16,8 @@ use std::{
 #[derive(Default)]
 pub struct Flow {
     pub open: bool,
+    pub timeline: bool,
+    pub failed_only: bool,
     pub graph: Option<Graph>,
     pub selected: usize,
     pub query: String,
@@ -124,6 +126,64 @@ impl Fact {
     }
 }
 impl Graph {
+    pub fn bounds(&self) -> Option<(i64, i64)> {
+        let mut times = self
+            .events
+            .iter()
+            .filter(|f| f.event.dated)
+            .map(|f| f.event.sort);
+        let start = times.next()?;
+        Some((start, times.next_back().unwrap_or(start)))
+    }
+    pub fn summary(&self) -> String {
+        use std::fmt::Write;
+        let mut out = format!(
+            "Trace {}{}\n{} components, {} events\n",
+            self.id,
+            if self.truncated { " (partial)" } else { "" },
+            self.nodes.len(),
+            self.events.len()
+        );
+        if let Some((start, end)) = self.bounds() {
+            let _ = writeln!(out, "Observed time range: {} ms", end - start);
+        }
+        let _ = writeln!(
+            out,
+            "Links: {}",
+            if self.inferred {
+                "first appearance only, calls unverified"
+            } else {
+                "parent spans"
+            }
+        );
+        for node in &self.nodes {
+            let _ = writeln!(
+                out,
+                "- {}: {} errors, {} warnings",
+                node.name, node.counts[0], node.counts[1]
+            );
+        }
+        let issues = self.events.iter().filter(|f| f.event.level <= 1);
+        let total = issues.clone().count();
+        if total > 0 {
+            out.push_str("\nWarnings and errors\n");
+        }
+        for f in issues.take(25) {
+            let _ = writeln!(
+                out,
+                "{} [{}] {}: {}",
+                f.event.time(),
+                crate::parse::LEVELS[f.event.level as usize],
+                f.component,
+                f.message.lines().next().unwrap_or("")
+            );
+        }
+        if total > 25 {
+            let _ = writeln!(out, "{} more issues omitted", total - 25);
+        }
+        out
+    }
+
     fn build(id: String, mut events: Vec<Fact>, mut truncated: bool) -> Self {
         events.sort_by_key(|f| (f.event.sort, f.event.file, f.event.start));
         let mut nodes: Vec<Node> = vec![];
@@ -397,5 +457,26 @@ mod tests {
                 .graph
                 .is_none()
         );
+    }
+
+    #[test]
+    fn timing_and_report() {
+        let g = collect(&crate::demo::demo(), None, || false)
+            .unwrap()
+            .graph
+            .unwrap();
+        let (start, end) = g.bounds().unwrap();
+        assert_eq!(end - start, 6231);
+        let summary = g.summary();
+        assert!(summary.contains("Payment authorization timed out"));
+        assert!(summary.contains("504 Gateway Timeout"));
+        assert!(!summary.contains("order_id"));
+        let src = Source {
+            path: "test".into(),
+            sample: Some(b"INFO trace_id=foo ok\n".as_slice().into()),
+        };
+        let g = collect(&[src], None, || false).unwrap().graph.unwrap();
+        assert!(g.bounds().is_none());
+        assert!(!g.summary().contains("time range"));
     }
 }

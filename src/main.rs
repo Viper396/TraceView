@@ -4,6 +4,8 @@ mod demo;
 mod engine;
 mod flow;
 mod parse;
+#[cfg(feature = "readme-shots")]
+mod screenshots;
 mod view;
 use eframe::egui::*;
 use engine::Event;
@@ -17,6 +19,12 @@ use std::{
 fn logo() -> IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/traceview.png"))
         .expect("valid embedded TraceView logo")
+}
+fn capturing() -> bool {
+    cfg!(feature = "readme-shots")
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|s| s == "--readme-shots")
 }
 fn main() -> eframe::Result<()> {
     let viewport = ViewportBuilder::default()
@@ -34,6 +42,8 @@ fn main() -> eframe::Result<()> {
     )
 }
 struct App {
+    #[cfg(feature = "readme-shots")]
+    shots: screenshots::Capture,
     logo: Option<TextureHandle>,
     sources: Vec<Source>,
     index: Arc<Index>,
@@ -89,6 +99,8 @@ impl App {
         let (page_tx, page_rx) = pages(ctx.clone());
         let (load_tx, load_rx) = mpsc::channel();
         let mut a = Self {
+            #[cfg(feature = "readme-shots")]
+            shots: Default::default(),
             logo: None,
             sources: vec![],
             index: Default::default(),
@@ -119,7 +131,7 @@ impl App {
             load_tx,
             load_rx,
         };
-        let paths: Vec<_> = if cfg!(test) {
+        let paths: Vec<_> = if cfg!(test) || capturing() {
             Vec::new()
         } else {
             std::env::args_os().skip(1).map(PathBuf::from).collect()
@@ -439,6 +451,17 @@ impl App {
     }
 }
 impl eframe::App for App {
+    #[cfg(feature = "readme-shots")]
+    fn raw_input_hook(&mut self, _: &Context, input: &mut RawInput) {
+        if !capturing() {
+            return;
+        }
+        input
+            .events
+            .retain(|e| matches!(e, eframe::egui::Event::Screenshot { .. }));
+        input.dropped_files.clear();
+        input.hovered_files.clear();
+    }
     fn clear_color(&self, _: &Visuals) -> [f32; 4] {
         [0.; 4]
     }
@@ -447,6 +470,10 @@ impl eframe::App for App {
         self.flow.poll();
         self.keys(ctx);
         self.draw(ctx);
+        #[cfg(feature = "readme-shots")]
+        if capturing() {
+            self.capture(ctx);
+        }
     }
 }
 
