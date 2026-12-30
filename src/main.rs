@@ -1,0 +1,514 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod appearance;
+mod demo;
+mod engine;
+mod flow;
+mod parse;
+mod view;
+use eframe::egui::*;
+use engine::Event;
+use engine::*;
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering, mpsc},
+    time::{Duration, Instant},
+};
+fn main() -> eframe::Result<()> {
+    let mut icon = vec![0; 64 * 64 * 4];
+    for y in 0..64 {
+        for x in 0..64 {
+            let i = (y * 64 + x) * 4;
+            let h = [8, 19, 12, 23, 7][(x / 13).min(4)];
+            icon[i..i + 4].copy_from_slice(
+                if (x % 13 >= 3 && x % 13 <= 9) && (y as i32 - 32).abs() < h {
+                    &[87, 226, 186, 255]
+                } else {
+                    &[18, 24, 32, 255]
+                },
+            );
+        }
+    }
+    let viewport = ViewportBuilder::default()
+        .with_transparent(true)
+        .with_inner_size([1280., 820.])
+        .with_min_inner_size([900., 580.])
+        .with_icon(IconData {
+            rgba: icon,
+            width: 64,
+            height: 64,
+        });
+    eframe::run_native(
+        "TraceView",
+        eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        },
+        Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))),
+    )
+}
+struct App {
+    sources: Vec<Source>,
+    index: Arc<Index>,
+    full: Option<Arc<Index>>,
+    engine: Engine,
+    filter: Filter,
+    marks: HashSet<engine::Id>,
+    pending: Option<Instant>,
+    busy: bool,
+    tailing: bool,
+    follow: bool,
+    last: Instant,
+    selected: Option<usize>,
+    jump: Option<usize>,
+    anchor: Option<engine::Id>,
+    cache: HashMap<Event, String>,
+    page_tx: mpsc::Sender<Vec<Page>>,
+    epoch: usize,
+    page_rx: mpsc::Receiver<(usize, Event, String)>,
+    requested: Vec<Event>,
+    prefs: appearance::Appearance,
+    settings: bool,
+    flow: flow::Flow,
+    raw: bool,
+    help: bool,
+    notice: String,
+    focus: bool,
+    load_tx: mpsc::Sender<(Vec<PathBuf>, String)>,
+    load_rx: mpsc::Receiver<(Vec<PathBuf>, String)>,
+}
+impl App {
+    fn new(ctx: Context) -> Self {
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("WINDIR") {
+            let mut fonts = FontDefinitions::default();
+            for (file, family) in [
+                ("segoeui.ttf", FontFamily::Proportional),
+                ("consola.ttf", FontFamily::Monospace),
+            ] {
+                if let Ok(data) = std::fs::read(PathBuf::from(&root).join("Fonts").join(file)) {
+                    fonts
+                        .font_data
+                        .insert(file.into(), FontData::from_owned(data).into());
+                    fonts
+                        .families
+                        .get_mut(&family)
+                        .unwrap()
+                        .insert(0, file.into());
+                }
+            }
+            ctx.set_fonts(fonts);
+        }
+        let (page_tx, page_rx) = pages(ctx.clone());
+        let (load_tx, load_rx) = mpsc::channel();
+        let mut a = Self {
+            sources: vec![],
+            index: Default::default(),
+            full: None,
+            engine: Engine::new(ctx.clone()),
+            filter: Default::default(),
+            marks: Default::default(),
+            pending: None,
+            busy: false,
+            tailing: false,
+            follow: false,
+            last: Instant::now(),
+            selected: None,
+            jump: None,
+            anchor: None,
+            cache: Default::default(),
+            page_tx,
+            epoch: 0,
+            page_rx,
+            requested: vec![],
+            prefs: appearance::Appearance::load(),
+            settings: false,
+            flow: Default::default(),
+            raw: false,
+            help: false,
+            notice: String::new(),
+            focus: false,
+            load_tx,
+            load_rx,
+        };
+        let paths: Vec<_> = if cfg!(test) {
+            Vec::new()
+        } else {
+            std::env::args_os().skip(1).map(PathBuf::from).collect()
+        };
+        if paths.is_empty() {
+            a.sources = demo::demo();
+            a.open_flow(None, &ctx);
+            a.refresh(false)
+        } else {
+            a.load(paths, ctx)
+        }
+        a
+    }
+    fn sample(&self) -> bool {
+        self.sources.first().is_some_and(|s| s.sample.is_some())
+    }
+    fn load(&self, paths: Vec<PathBuf>, ctx: Context) {
+        let tx = self.load_tx.clone();
+        std::thread::spawn(move || {
+            let mut files = vec![];
+            let mut msg = String::new();
+            for path in paths {
+                if path.is_dir() {
+                    match std::fs::read_dir(&path) {
+                        Ok(dir) => {
+                            for entry in dir.flatten() {
+                                let p = entry.path();
+                                if p.is_file()
+                                    && p.extension().is_some_and(|x| {
+                                        matches!(
+                                            x.to_string_lossy().to_lowercase().as_str(),
+                                            "log" | "txt" | "out" | "json" | "jsonl" | "ndjson"
+                                        )
+                                    })
+                                {
+                                    files.push(p)
+                                }
+                            }
+                        }
+                        Err(e) => msg = e.to_string(),
+                    }
+                } else {
+                    files.push(path)
+                }
+            }
+            files.sort();
+            files.dedup();
+            if files.is_empty() && msg.is_empty() {
+                msg = "No supported log files in this folder".into()
+            }
+            let _ = tx.send((files, msg));
+            ctx.request_repaint()
+        });
+    }
+    fn open(&self, folder: bool, ctx: &Context) {
+        let d = rfd::FileDialog::new();
+        let paths = if folder {
+            d.pick_folder().map(|p| vec![p])
+        } else {
+            d.pick_files()
+        };
+        if let Some(paths) = paths {
+            self.load(paths, ctx.clone())
+        }
+    }
+    fn reset(&mut self) {
+        self.flow = Default::default();
+        self.marks.clear();
+        self.filter = Default::default();
+        self.index = Default::default();
+        self.full = None;
+        self.selected = None;
+        self.anchor = None;
+        self.jump = Some(0);
+        self.epoch += 1;
+        self.cache.clear();
+        self.requested.clear();
+        self.follow = false;
+        self.notice.clear();
+        self.refresh(false)
+    }
+    fn refresh(&mut self, tail: bool) {
+        self.pending = None;
+        if tail {
+            self.full = None;
+        }
+        self.busy = true;
+        self.tailing = tail;
+        let id = self.engine.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.engine.tx.send((
+            id,
+            Job {
+                cached: self.full.clone(),
+                sources: self.sources.clone(),
+                filter: self.filter.clone(),
+                base: tail.then(|| self.index.clone()),
+            },
+        ));
+    }
+    fn change(&mut self) {
+        self.flow.open = false;
+        self.follow = false;
+        self.selected = None;
+        self.jump = Some(0);
+        self.anchor = None;
+        self.pending = Some(Instant::now());
+        self.engine.generation.fetch_add(1, Ordering::Relaxed);
+    }
+    fn mark(&mut self, e: Event) {
+        if !self.marks.remove(&e.id()) {
+            self.marks.insert(e.id());
+        }
+        if self.filter.marks.is_some() {
+            self.filter.marks = Some(self.marks.clone());
+            self.change()
+        }
+    }
+    fn goto(&mut self, i: usize) {
+        if i < self.index.events.len() {
+            self.selected = Some(i);
+            self.jump = Some(i);
+            self.follow = false
+        }
+    }
+    fn error(&mut self, reverse: bool) {
+        let rows = &self.index.events;
+        let n = rows.len();
+        let start = self
+            .selected
+            .unwrap_or(if reverse { 0 } else { n.saturating_sub(1) });
+        if let Some(i) = (1..=n)
+            .map(|k| {
+                if reverse {
+                    (start + n - k) % n
+                } else {
+                    (start + k) % n
+                }
+            })
+            .find(|&i| rows[i].level == 0)
+        {
+            self.goto(i)
+        } else {
+            self.notice = "No errors in these results".into()
+        }
+    }
+    fn poll(&mut self, ctx: &Context) {
+        let paths: Vec<_> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !paths.is_empty() {
+            self.load(paths, ctx.clone())
+        }
+        while let Ok((paths, msg)) = self.load_rx.try_recv() {
+            if !paths.is_empty() {
+                if self.sample() {
+                    self.sources.clear()
+                }
+                for path in paths {
+                    if self.sources.len() < u16::MAX as usize
+                        && !self.sources.iter().any(|s| s.path == path)
+                    {
+                        self.sources.push(Source { path, sample: None })
+                    }
+                }
+                self.reset();
+            }
+            self.notice = msg;
+        }
+        while let Ok((id, result)) = self.engine.rx.try_recv() {
+            if id != self.engine.generation.load(Ordering::Relaxed) {
+                continue;
+            }
+            self.busy = false;
+            self.last = Instant::now();
+            if let Some(idx) = result {
+                self.notice = idx.errors.join("  |  ");
+                if let Some(id) = self.anchor.take() {
+                    self.selected = idx.events.iter().position(|e| e.id() == id);
+                    self.jump = self.selected;
+                    if self.selected.is_none() {
+                        self.notice="Event unavailable in this snapshot. Check the file or narrow the results.".into();
+                    }
+                }
+                if self.follow {
+                    self.jump = idx.events.len().checked_sub(1);
+                    self.selected = None
+                }
+                if !idx.errors.is_empty() {
+                    self.follow = false;
+                    self.full = None;
+                }
+                if !self.tailing {
+                    self.jump = self.selected.or(Some(0));
+                }
+                if self.tailing {
+                    self.flow = Default::default();
+                    self.epoch += 1;
+                    self.cache.clear();
+                    self.requested.clear();
+                }
+                self.index = Arc::new(idx);
+                if self.filter == Filter::default() && self.index.errors.is_empty() {
+                    self.full = Some(self.index.clone())
+                }
+            }
+        }
+        if self.pending.is_some_and(|t| t.elapsed().as_millis() >= 180) {
+            self.refresh(false)
+        }
+        if self.follow
+            && !self.busy
+            && self.pending.is_none()
+            && self.index.errors.is_empty()
+            && self.last.elapsed().as_millis() > 800
+        {
+            self.refresh(true)
+        }
+        if self.pending.is_some() || self.busy || self.follow {
+            ctx.request_repaint_after(Duration::from_millis(80))
+        }
+        while let Ok((epoch, e, text)) = self.page_rx.try_recv() {
+            if epoch != self.epoch {
+                continue;
+            }
+            if self.cache.len() >= 450 {
+                self.epoch += 1;
+                self.cache.clear();
+                self.requested.clear()
+            }
+            self.cache.insert(e, text);
+        }
+    }
+    fn keys(&mut self, ctx: &Context) {
+        let key = |k| ctx.input(|i| i.key_pressed(k));
+        let cmd = ctx.input(|i| i.modifiers.command);
+        let shift = ctx.input(|i| i.modifiers.shift);
+        if key(Key::F1) {
+            self.help = !self.help
+        }
+        if cmd && key(Key::O) {
+            self.open(shift, ctx)
+        }
+        if cmd && key(Key::Comma) {
+            self.settings = !self.settings;
+        }
+        if cmd && (key(Key::F) || key(Key::K)) {
+            self.flow.open = false;
+            self.settings = false;
+            self.help = false;
+            self.focus = true
+        }
+        if key(Key::Escape) {
+            if self.settings {
+                self.settings = false;
+                return;
+            }
+            if self.flow.open {
+                self.flow.open = false;
+                return;
+            }
+            self.selected = None;
+            self.help = false;
+            self.notice.clear()
+        }
+        if cmd && key(Key::T) && !self.sources.is_empty() {
+            self.open_flow(None, ctx)
+        }
+        if self.flow.open || self.settings {
+            return;
+        }
+        if key(Key::F3) {
+            self.error(shift)
+        }
+        if key(Key::F5) {
+            self.flow = Default::default();
+            self.full = None;
+            self.epoch += 1;
+            self.cache.clear();
+            self.requested.clear();
+            self.selected = None;
+            self.refresh(false)
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if key(Key::ArrowDown) {
+            self.goto(self.selected.map_or(0, |i| i + 1))
+        }
+        if key(Key::ArrowUp) {
+            self.goto(self.selected.unwrap_or(1).saturating_sub(1))
+        }
+        if key(Key::End) {
+            self.goto(self.index.events.len().saturating_sub(1))
+        }
+        if key(Key::Home) {
+            self.goto(0)
+        }
+        if let Some(e) = self
+            .selected
+            .and_then(|i| self.index.events.get(i))
+            .copied()
+        {
+            if cmd && key(Key::B) {
+                self.mark(e)
+            }
+            if cmd
+                && key(Key::C)
+                && let Some(s) = self.cache.get(&e)
+            {
+                ctx.copy_text(s.clone())
+            }
+        }
+    }
+}
+impl eframe::App for App {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.poll(ctx);
+        self.flow.poll();
+        self.keys(ctx);
+        self.draw(ctx);
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    #[test]
+    fn flow_and_search_keyboard() {
+        let ctx = Context::default();
+        let mut app = App::new(ctx.clone());
+        app.prefs = Default::default();
+        let start = Instant::now();
+        while app.flow.busy() || app.busy {
+            app.flow.poll();
+            app.poll(&ctx);
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.flow.open);
+        assert_eq!(
+            app.flow.graph.as_ref().unwrap().nodes[app.flow.selected].name,
+            "Payments"
+        );
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 580.))),
+            ..Default::default()
+        };
+        let draw = |app: &mut App, input| {
+            ctx.run(input, |ctx| {
+                app.keys(ctx);
+                app.draw(ctx);
+            })
+        };
+        assert!(!draw(&mut app, input.clone()).shapes.is_empty());
+        let mut search = input.clone();
+        search.modifiers = Modifiers::COMMAND;
+        search.events.push(eframe::egui::Event::Key {
+            key: Key::K,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        let _ = draw(&mut app, search);
+        assert!(!app.flow.open);
+        assert!(ctx.memory(|m| m.has_focus(eframe::egui::Id::new("global_search"))));
+        app.settings = true;
+        app.prefs.light = true;
+        app.prefs.opacity = 85;
+        app.prefs.motion = false;
+        assert!(!draw(&mut app, input).shapes.is_empty());
+    }
+}
